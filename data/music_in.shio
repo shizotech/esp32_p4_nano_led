@@ -1,0 +1,327 @@
+//What the effects hear: one beat clock and eight loudness bands, made from what is there (README, "Music").
+//- the beat: DJ Watch while a deck plays, else the built-in microphone while it hears music, else a fixed or tapped
+//  tempo. A change of the source never jumps: the clock runs on and is pulled to the new beat.
+//- the loudness: the microphone (it hears what the room hears), else the waveform DJ Watch reads from the playing track,
+//  else a pulse on the beat, so effects that follow the sound are never dark.
+//- DJ Watch tells the beat tracker of the microphone the right tempo, so it goes on with it when DJ Watch is gone.
+//The other end of the DJ Watch messages: docs/relay-und-audio.md of shizotech/prolink-bridge.
+
+using std;
+
+DJ_PORT = 9000;       //we listen here
+DJ_HELLO_PORT = 9001; //who has DJ data listens here
+DJ_HELLO_MS = 2000;
+DJ_LOST_MS = 2000;    //no message this long: DJ Watch is gone
+MIC_MUSIC_LEVEL = 0.01;
+MIC_HOLD_MS = 4000;   //a pause in the music this long keeps the microphone
+BEAT_WRAP = 8000.0;   //in beats: whole for every bar and for effect speeds in steps of 1/16
+
+mic = esp32.mic();
+//#942: false on a board without the ES8311 or after an I2C error at boot
+mic_ok = mic.install();
+if(!mic_ok)
+	print("No microphone, the effects run with DJ Watch or a fixed tempo.");
+
+class music_in
+{
+	//settings (show.json)
+	beat_source = "auto";  //auto, djwatch, mic, fixed
+	level_source = "auto"; //auto, mic, djwatch, beat
+	fixed_bpm = 120.0;
+	device_name = "ESP32";
+
+	//what the effects read
+	beat = 0.0;
+	bpm = 120.0;
+	beat_now = "fixed";    //the source in use
+	level_now = "beat";
+	bar_known = false;     //beat is a multiple of 4 on the one of the bar
+
+	//DJ Watch
+	socket = None;
+	dj_ip = "";
+	dj_seen = 0;           //millis of the last message, 0 = never
+	dj_live = 0;           //millis of the last /prolink/live
+	dj_playing = false;
+	dj_on_air = false;
+	dj_bpm = 0.0;
+	dj_bar_pos = -1.0;     //0..4 at dj_pos_time, -1 = unknown
+	dj_pos_time = 0;
+	dj_to_cue = -1;
+	dj_phrase = "";
+	dj_to_phrase = -1;
+	dj_low = -1.0;
+	dj_mid = -1.0;
+	dj_high = -1.0;
+	dj_title = "";
+	dj_artist = "";
+	phrase_count = 0;      //goes up with every new phrase and every cue reached: the show changes scenes on it
+
+	private last_time = -1;
+	private hello_time = 0;
+	private mic_heard = 0;
+	private taps = [];
+	private hinted_bpm = 0.0;
+
+	open()
+	{
+		socket = esp32.osc(DJ_PORT);
+	}
+
+	//once per frame
+	update()
+	{
+		now = millis();
+		if(last_time == -1 || now < last_time)
+			last_time = now;
+		dt = (now - last_time) / 1000.0;
+		last_time = now;
+		if(dt > 1.0)
+			dt = 1.0;
+
+		listen(now);
+		if(mic_ok && mic.level() > MIC_MUSIC_LEVEL)
+			mic_heard = now;
+
+		beat_now = pick_beat();
+		level_now = pick_level();
+
+		target = -1.0; //where in the beat (or in the bar) the source is
+		span = 1.0;
+		bar_known = false;
+		if(beat_now == "djwatch")
+		{
+			bpm = dj_bpm;
+			if(dj_bar_pos >= 0.0)
+			{
+				target = dj_bar_pos + (now - dj_pos_time) * bpm / 60000.0;
+				span = 4.0;
+				bar_known = true;
+			}
+		}
+		else if(beat_now == "mic")
+		{
+			tempo = mic.tempo();
+			if(tempo > 0.0)
+				bpm = tempo;
+			target = mic.beat();
+		}
+		else if(beat_source == "fixed" || bpm <= 0.0)
+			bpm = fixed_bpm;
+		//auto without any source: the last tempo goes on
+
+		step = dt * bpm / 60.0;
+		beat += step;
+		if(target >= 0.0)
+		{
+			diff = math.fract((target - beat) / span + 1000000.0 / span) * span;
+			if(diff > span / 2.0)
+				diff -= span;
+			//Whole beats are jumped (hard to see: most effects repeat with every beat), the rest is pulled over at
+			//most half the speed of the clock, so nothing runs backwards
+			whole = math.round(diff);
+			beat += whole;
+			pull = (diff - whole) * math.min(1.0, dt * 6.0);
+			beat += math.clamp(pull, 0.0 - step * 0.5, step * 0.5);
+		}
+		if(beat < 0.0)
+			beat += BEAT_WRAP;
+		if(beat >= BEAT_WRAP)
+			beat -= BEAT_WRAP;
+
+		//On a beat of DJ Watch the tracker of the microphone gets its tempo, when it is off
+		if(beat_now == "djwatch" && mic_ok && math.fract(beat) < 0.1 && math.abs(hinted_bpm - bpm) > 0.5)
+		{
+			hinted_bpm = bpm;
+			mic.hint_tempo(bpm);
+		}
+		if(beat_now != "djwatch")
+			hinted_bpm = 0.0;
+	}
+
+	dj_connected()
+	{
+		return dj_seen != 0 && millis() - dj_seen < DJ_LOST_MS;
+	}
+
+	mic_hears()
+	{
+		return mic_ok && mic_heard != 0 && millis() - mic_heard < MIC_HOLD_MS;
+	}
+
+	pick_beat()
+	{
+		dj = dj_connected() && dj_bpm > 0.0;
+		if(beat_source == "fixed")
+			return "fixed";
+		if(beat_source == "mic")
+			return mic_ok ? "mic" : "fixed";
+		if(beat_source == "djwatch")
+			return dj ? "djwatch" : "fixed";
+		if(dj && dj_playing)
+			return "djwatch";
+		if(mic_hears())
+			return "mic";
+		return dj ? "djwatch" : "fixed";
+	}
+
+	pick_level()
+	{
+		wave = dj_connected() && dj_playing && dj_low >= 0.0;
+		if(level_source == "beat")
+			return "beat";
+		if(level_source == "mic")
+			return mic_ok ? "mic" : "beat";
+		if(level_source == "djwatch")
+			return wave ? "djwatch" : "beat";
+		if(mic_hears())
+			return "mic";
+		return wave ? "djwatch" : "beat";
+	}
+
+	//0..1 of the band 0 (bass) to 7 (highs)
+	band(i)
+	{
+		if(level_now == "mic")
+			return mic.peak_band(i);
+		if(level_now == "djwatch")
+			return math.max(0.0, i < 3 ? dj_low : (i < 6 ? dj_mid : dj_high));
+		//a pulse on the beat, the highs between two beats
+		fall = 1.0 - math.fract(i < 5 ? beat : beat + 0.5);
+		return fall * fall * (i < 3 ? 1.0 : 0.7);
+	}
+
+	peak()
+	{
+		if(level_now == "mic")
+			return mic.peak();
+		return math.max(band(0), math.max(band(4), band(7)));
+	}
+
+	num_bins()
+	{
+		if(level_now == "mic")
+			return mic.num_bins();
+		return 8;
+	}
+
+	bin(i)
+	{
+		if(level_now == "mic")
+			return mic.peak_bin(i);
+		return band(int(i));
+	}
+
+	//A tap of the tempo button: the average of the last taps, and the beat is now
+	tap()
+	{
+		now = millis();
+		if(taps.size() > 0 && (now - taps[taps.size() - 1] > 2000 || now < taps[taps.size() - 1]))
+			taps = [];
+		taps.push_back(now);
+		if(taps.size() > 8)
+			taps.erase(0);
+		if(taps.size() >= 3)
+		{
+			tapped = 60000.0 * (taps.size() - 1) / math.max(1, now - taps[0]);
+			if(tapped >= 30.0 && tapped <= 300.0)
+			{
+				fixed_bpm = tapped;
+				beat_source = "fixed";
+			}
+		}
+		on_beat();
+	}
+
+	//The beat is now
+	on_beat()
+	{
+		beat = math.mod(math.round(beat), BEAT_WRAP);
+	}
+
+	listen(now)
+	{
+		if(!socket)
+			return;
+
+		if(now - hello_time >= DJ_HELLO_MS || now < hello_time)
+		{
+			hello_time = now;
+			socket.broadcast(DJ_HELLO_PORT, "/prolink/hello", [device_name]);
+		}
+
+		for(msg : socket.read())
+			take(msg, now);
+	}
+
+	take(msg, now)
+	{
+		if(!msg.address.starts("/prolink/"))
+			return;
+		//The box and a computer may both answer: the first one stays until it is silent
+		if(dj_ip != "" && dj_ip != msg.ip && dj_connected())
+			return;
+		if(dj_ip != msg.ip)
+		{
+			dj_ip = msg.ip;
+			dj_live = 0;
+			dj_low = -1.0;
+		}
+		dj_seen = now;
+		a = msg.args;
+
+		if(msg.address == "/prolink/live" && a.size() >= 12)
+		{
+			dj_live = now;
+			dj_playing = a[1] > 0 && (a[2] & 1) ? true : false;
+			dj_on_air = (a[2] & 2) ? true : false;
+			dj_bpm = float(a[3]);
+			dj_bar_pos = float(a[5]);
+			dj_pos_time = now;
+			dj_to_cue = a[6];
+			new_phrase(a[7]);
+			dj_to_phrase = a[8];
+			dj_low = float(a[9]);
+			dj_mid = float(a[10]);
+			dj_high = float(a[11]);
+			return;
+		}
+		if(msg.address == "/prolink/cue")
+		{
+			phrase_count++;
+			return;
+		}
+		if(msg.address == "/prolink/track" && a.size() >= 3)
+		{
+			dj_title = a[1];
+			dj_artist = a[2];
+			return;
+		}
+
+		//A DJ Watch that does not send /prolink/live yet: the single messages
+		if(dj_live != 0 && now - dj_live < DJ_LOST_MS)
+			return;
+		if(msg.address == "/prolink/beat" && a.size() >= 2)
+		{
+			dj_playing = true;
+			dj_bpm = float(a[1]);
+			dj_bar_pos = a[0] - 1.0;
+			dj_pos_time = now;
+		}
+		else if(msg.address == "/prolink/play" && a.size() >= 1)
+			dj_playing = a[0] ? true : false;
+		else if(msg.address == "/prolink/phrase" && a.size() >= 1)
+			new_phrase(a[0]);
+	}
+
+	new_phrase(name)
+	{
+		if(name == dj_phrase)
+			return;
+		if(name != "" && dj_phrase != "")
+			phrase_count++;
+		dj_phrase = name;
+	}
+}
+
+Music = music_in();

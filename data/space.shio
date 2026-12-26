@@ -1,0 +1,189 @@
+//The setup in space (led_space.h): what the pieces look like, on which output they hang, where they stand in each
+//variant, and the look the LEDs show. The effect runs by the place of each LED: once over the whole setup, the same on
+//every piece, or from piece to piece. Included by web.shio before show.shio (scenes keep a look and a variant).
+//
+//  setup = [shapes = [id -> [kind = "flower" | "ring" | "polygon" | "line" | "matrix" | "points", name, ...]],
+//           pieces = [[shape, name, output, start (-1: behind the one before on this output), reversed], ...],
+//           variants = [[id, name, arrange (how the page placed them), places = [[x, y, z, roll, pitch, yaw, order], ...]], ...],
+//           active = index of the variant]
+//  look  = [layers = [[fx, spread, dir, beats, seconds, size, amount, react, colours, cls, pieces, opacity, blend], ...]]
+//Metres, x to the right, y up, z to the audience.
+
+SETUP_FILE = "setup3d.json";
+LOOK_FILE = "look.json";
+
+space = esp32.led_space();
+space_setup = fileio.read_json(SETUP_FILE);
+space_look = fileio.read_json(LOOK_FILE);
+space_clock = 0.0;
+space_last_ms = 0;
+
+trigger_setup_save = 0;
+trigger_look_save = 0;
+
+//Before a setup was made: every segment of the LED setup is a strip (or a matrix), one below the other
+setup_from_segments()
+{
+	made = [shapes = [], pieces = [], active = 0];
+	places = [];
+	for(o = 0; o < led_segments.size(); o++)
+	{
+		start = 0;
+		segs = led_segments[o].segments;
+		if(!segs)
+			continue;
+		for(j = 0; j < segs.size(); j++)
+		{
+			seg = segs[j];
+			width = std.int(seg.width);
+			height = std.int(math.max(1, seg.height));
+			count = std.int(math.max(1, seg.count));
+			id = height > 1 ? "matrix" + width + "x" + height : "line" + width;
+			if(height > 1)
+				made.shapes[id] = [kind = "matrix", name = "Matrix " + width + " x " + height, width = width, height = height, size = math.max(width, height) / 60.0, serpentine = 0];
+			else
+				made.shapes[id] = [kind = "line", name = "Strip " + width, leds = width, size = width / 60.0];
+			for(k = 0; k < count; k++)
+			{
+				made.pieces.push_back([shape = id, name = std.string(led_segments[o].name) + ", " + seg.name, output = o, start = start, reversed = seg.reverse ? 1 : 0]);
+				places.push_back([x = 0.0, y = 0.0 - places.size() * 0.12, z = 0.0]);
+				start += width * height;
+			}
+		}
+	}
+	made.variants = [[id = "rows", name = "Rows", arrange = [kind = "row"], places = places]];
+	return made;
+}
+
+default_look()
+{
+	return [layers = [[fx = "flow", spread = "whole", dir = "around", beats = 8, size = 0.4, amount = 0.0, react = "none",
+		colours = ["#ff2d95", "#7a2bff", "#19c8ff"]]]];
+}
+
+//The effect of a controller with the firmware before 3D (effects.json, one per group: the first one)
+look_from_effects(groups)
+{
+	if(!groups || groups.size() == 0)
+		return None;
+	old = groups[0];
+	kinds = ["Solid Color" = "solid", Chase1 = "chase", Chase2 = "chase", Beat = "pulse", BeatAudio = "pulse", BeatAudio2 = "pulse",
+		Sparkle = "sparkle", Spectrum = "spectrum", Spectrum2 = "spectrum", Scanner = "bounce", "Scanner 2" = "bounce"];
+	if(!old.effect || !kinds.has(old.effect))
+		return None;
+	colours = [];
+	for(key : ["color1", "color2"])
+	{
+		if(std.is_string(old[key]))
+			colours.push_back(old[key]);
+	}
+	if(!colours.size())
+		return None;
+	return [layers = [[fx = kinds[old.effect], spread = "part", dir = old.direction == "reverse" ? "strip_back" : "strip",
+		beats = 1.0 / math.clamp(float(old.speed ?? 0.5), 0.02, 4.0), size = float(old.ctrl1 ?? 0.5), amount = 0.5,
+		react = std.string(old.effect).starts("BeatAudio") ? "bass" : "none", opacity = math.clamp(float(old.intensity ?? 1.0), 0.0, 1.0),
+		colours = colours]]];
+}
+
+if(!space_setup || !space_setup.pieces)
+	space_setup = setup_from_segments();
+if(!space_look || !space_look.layers)
+	space_look = look_from_effects(fileio.read_json("effects.json")) ?? default_look();
+
+//The outputs get as many LEDs as the pieces on them need
+fit_outputs()
+{
+	needed = space.info().outputs;
+	changed = false;
+	for(o = 0; o < led_segments.size() && o < needed.size(); o++)
+	{
+		if(needed[o] == 0 || get_output_leds(led_segments[o]) == needed[o])
+			continue;
+		led_segments[o].segments = [[name = "Setup", width = needed[o], height = 1, count = 1, color = "#000000", brightness = 255, enabled = 1, group = "Default"]];
+		changed = true;
+	}
+	if(!changed)
+		return;
+	update_segments();
+	trigger_segment_update = true;
+}
+
+apply_look(fade)
+{
+	space.set_look(space_look.layers, float(fade));
+}
+
+set_setup(setup)
+{
+	if(!setup || !setup.has("pieces") || !setup.has("shapes") || !setup.has("variants"))
+		return [ok = 0, error = "This is no setup."];
+	space_setup = setup;
+	space.set_setup(space_setup);
+	fit_outputs();
+	trigger_setup_save = 1;
+	return space.info();
+}
+
+set_look(look, fade)
+{
+	if(!look || !look.layers)
+		return;
+	space_look = look;
+	apply_look(fade);
+	trigger_look_save = 1;
+}
+
+variant_id()
+{
+	i = std.int(space_setup.active ?? 0);
+	return i < space_setup.variants.size() ? std.string(space_setup.variants[i].id) : "";
+}
+
+//Another arrangement of the same pieces, by its id
+set_variant(id)
+{
+	for(i = 0; i < space_setup.variants.size(); i++)
+	{
+		if(space_setup.variants[i].id == id && i != std.int(space_setup.active ?? 0))
+		{
+			space_setup.active = i;
+			space.set_setup(space_setup);
+			trigger_setup_save = 1;
+		}
+	}
+}
+
+draw_space(speed)
+{
+	now = millis();
+	if(space_last_ms == 0 || now < space_last_ms)
+		space_last_ms = now;
+	space_clock += (now - space_last_ms) / 1000.0 * speed;
+	space_last_ms = now;
+	bands = [];
+	for(i = 0; i < 8; i++)
+		bands.push_back(Music.band(i));
+	space.set_sound(bands, Music.peak());
+	space.render(space_clock, Music.beat * speed);
+	driver.space_frame(space);
+}
+
+space_routes(menu)
+{
+	menu.on_json("/space_get", [](post_data) { return [setup = space_setup, look = space_look, info = space.info()]; });
+	menu.on_json("/space_setup", [](post_data) { return set_setup(std.json(post_data.plain ?? "")); });
+	menu.on_json("/space_variant", [](post_data)
+	{
+		d = std.json(post_data.plain ?? "");
+		set_variant(d.id);
+		return space.info();
+	});
+	//light one piece to find it, -1: none
+	menu.on_json("/space_find", [](post_data)
+	{
+		d = std.json(post_data.plain ?? "");
+		space.show_piece(std.int(d.piece ?? -1));
+		return [ok = 1];
+	});
+	menu.on_data("/space_points", []() { return space.points(); });
+}

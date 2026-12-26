@@ -96,11 +96,15 @@ class web_page
     add_ctrl("slider", name, cb2, options);
   }
 
-  add_text(name, cb, defaultv)
+  //#942: config_key = the key of config.json the control reads and writes, when it is not get_id(name) (the
+  //firmware reads "static_ip" and "dhcp"; the controls "IP" and "DHCP Server" wrote "ip" / "dhcpserver")
+  add_text(name, cb, defaultv, config_key = "")
   {
     options = [value=defaultv];
     
     id = get_id(name);
+    if(config_key)
+      id = config_key;
     
     if(esp32.config().has(id))
       options.value = esp32.config()[id];
@@ -118,11 +122,13 @@ class web_page
     add_ctrl("text", name, cb2, options);
   }
 
-  add_checkbox(name, cb, defaultv)
+  add_checkbox(name, cb, defaultv, config_key = "")
   {
     options = [checked=defaultv];
     
     id = get_id(name);
+    if(config_key)
+      id = config_key;
     
     if(esp32.config().has(id))
       options.checked = esp32.config()[id];
@@ -170,6 +176,19 @@ class web_page
    closed_last_section = 1;
 }
 
+//#942: WPA2 needs 8 to 63 characters, the soft-AP did not start with a shorter password. Empty = an open soft-AP.
+set_soft_ap_password(post_data)
+{
+	pw = std.string(post_data.value ?? "");
+	if(pw.size() > 0 && (pw.size() < 8 || pw.size() > 63))
+	{
+		print("The soft-AP password needs 8 to 63 characters, not stored.");
+		return;
+	}
+	esp32.set_config("password", pw);
+	config_update = 1;
+}
+
 class web_menu
 {
   header_buttons = [
@@ -190,17 +209,21 @@ class web_menu
 		page.add_section("Please connect the ESP to the internet and then reboot");
 		page.add_section("Network", "Network settings");
 		page.add_text("Name", 0, "ESP32");
-		page.add_text("Password", 0, ""); //Issue #79: no default password, see the serial log of the first boot
-		page.add_text("IP", 0, "2.0.0.10");
+		page.add_text("Password", set_soft_ap_password, ""); //Issue #79: no default password, see the serial log of the first boot
+		page.add_text("IP", 0, "2.0.0.10", "static_ip");
 		page.add_text("Gateway", 0, "2.0.0.1");
 		page.add_text("Netmask", 0, "255.255.255.0");
-		page.add_checkbox("DHCP Server", 0, 0);
+		page.add_checkbox("DHCP Server", 0, 0, "dhcp");
 
 		page.add_section("Connect to WLANs");
 
+		//#942: a copy: JSON values are shared on assignment, resize(6) on the live config made the next save write
+		//null entries (the firmware waited 10 s for each of them at boot)
 		wlans = esp32.config("wlans");
 		
-		if(!wlans)
+		if(wlans)
+			wlans = wlans.copy();
+		else
 			wlans = [];
 
 		wlans.resize(6);

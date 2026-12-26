@@ -25,7 +25,7 @@ upload_timeout_ms = 30000;
 
 if(target == "ESP32")
 {
-	print("\"ESP32\" is the default name of every new device. Pass its MAC or IP, or give it a name on its SETTINGS page first.");
+	print("\"ESP32\" is the default name of every new device. Pass its MAC or IP, or give it a name on its page (System) first.");
 	std.exitprocess(1);
 }
 

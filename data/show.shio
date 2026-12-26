@@ -1,0 +1,878 @@
+//The show without a computer: scenes (a look of space.shio, an arrangement and a clip under a name), recorded clips, the automatic change
+//between scenes, brightness and blackout. One status and one control function serve the page and
+//VibeVJ (ShizoNet commands led_*, README "Remote control").
+//Included by web.shio behind what it uses (led_segments, driver, net, update_segments(), space.shio):
+//a function can not call one that comes further down, and assigning a global from there would make a local.
+
+SHOW_FILE = "show.json";
+CLIPS_FILE = "clips.json";
+CLIP_DIR = "/clips";
+STORE_DIR = "/store";
+CLIP_MAX_BYTES = 4 * 1024 * 1024;
+STORE_MAX_BYTES = 256 * 1024;
+PROTOCOL_VERSION = 1;
+
+show_defaults()
+{
+	return [
+		scenes = [],
+		scene = -1,          //the scene that plays, -1 = none (the effects were set by hand)
+		clip = "",           //id of the clip that plays instead of the effects
+		master = 1.0,
+		fade = 0.5,          //seconds from one scene to the next
+		blackout = 0,
+		speed = 1.0,
+		auto_on = 0,         //change the scene by itself
+		auto_bars = 16,
+		auto_phrase = 1,     //with DJ Watch: on a new phrase or a memory cue instead of after auto_bars
+		beat_source = "auto",
+		level_source = "auto",
+		bpm = 120.0,
+	];
+}
+
+show = fileio.read_json(SHOW_FILE);
+if(!show)
+	show = [];
+show_missing = show_defaults();
+for(i = 0; i < show_missing.size(); i++)
+{
+	if(!show.has(show_missing.key(i)))
+		show[show_missing.key(i)] = show_missing[i];
+}
+
+clips = fileio.read_json(CLIPS_FILE);
+if(!clips)
+	clips = [];
+
+trigger_show_update = 0;
+own_effects_on = 0; //not saved: after a restart Art-Net has the LEDs again
+
+//--- files ---------------------------------------------------------------------------------------
+//Files are read and written in one script thread (update_config_thread of web.shio has the same reason: fileio calls
+//from the tasks of the web server and the network hung on the ESP32)
+
+file_jobs = [];
+
+file_job(fn)
+{
+	job = [fn = fn, done = 0, result = None];
+	file_jobs.push_back(job);
+	for(i = 0; i < 3000 && !job.done; i++)
+		sleep(10);
+	return job.result;
+}
+
+file_thread()
+{
+	for(1)
+	{
+		if(trigger_show_update)
+		{
+			sleep(500);
+			trigger_show_update = 0;
+			fileio.write_json(SHOW_FILE, show);
+		}
+		if(trigger_setup_save || trigger_look_save)
+		{
+			sleep(500);
+			if(trigger_setup_save)
+			{
+				trigger_setup_save = 0;
+				fileio.write_json(SETUP_FILE, space_setup);
+			}
+			if(trigger_look_save)
+			{
+				trigger_look_save = 0;
+				fileio.write_json(LOOK_FILE, space_look);
+			}
+		}
+		if(file_jobs.size() > 0)
+		{
+			job = file_jobs[0];
+			file_jobs.erase(0);
+			try {
+				fn = job.fn;
+				job.result = fn();
+			}
+			catch(e) {
+				print("file job failed: ", e);
+			}
+			job.done = 1;
+			continue;
+		}
+		sleep(20);
+	}
+}
+
+//A name as a file name
+file_id(name)
+{
+	id = std.string(name).lowercase().replace(" ", "_").removecharsexcept("abcdefghijklmnopqrstuvwxyz0123456789_-");
+	if(id.size() > 24)
+		id = id.substr(0, 24);
+	return id;
+}
+
+//--- clips ---------------------------------------------------------------------------------------
+//A clip is what VibeVJ sent to the LEDs, frame by frame (driver.layout().frame_bytes each). It lies in files of a few
+//whole frames, so sending, storing and loading go in small steps and the show keeps running.
+
+clip_playing = None; //[info, data = [binary, ...]]
+clip_upload = None;
+clip_loading = "";
+clip_error = "";
+clip_time = 0.0;
+
+find_clip(id)
+{
+	for(i = 0; i < clips.size(); i++)
+	{
+		if(clips[i].id == id)
+			return clips[i];
+	}
+	return None;
+}
+
+chunk_path(id, i)
+{
+	return CLIP_DIR + "/" + id + "_" + i + ".bin";
+}
+
+remove_chunks(id, count)
+{
+	for(c = 0; c < count; c++)
+		fileio.remove(chunk_path(id, c));
+}
+
+stop_clip()
+{
+	clip_playing = None;
+	clip_loading = "";
+	show.clip = "";
+}
+
+//Loads the clip next to the running show and starts it when all of it is there
+start_clip(id)
+{
+	info = find_clip(id);
+	clip_error = "";
+	if(!info)
+	{
+		clip_error = "This animation is not on the controller.";
+		return false;
+	}
+	if(info.frame_bytes != driver.layout().frame_bytes)
+	{
+		clip_error = "This animation was recorded for another LED setup.";
+		return false;
+	}
+	show.clip = id;
+	if(clip_playing)
+	{
+		if(clip_playing.info.id == id)
+			return true;
+	}
+	if(esp32.free_memory() < info.bytes + 512 * 1024)
+	{
+		clip_error = "Not enough memory for this animation.";
+		show.clip = "";
+		return false;
+	}
+	clip_loading = id;
+	loader = std.thread([info]()
+	{
+		data = [];
+		for(c = 0; c < info.chunks; c++)
+		{
+			part = file_job([info, c]() { return fileio.read_file(chunk_path(info.id, c)); });
+			if(!part || clip_loading != info.id)
+			{
+				if(clip_loading == info.id)
+				{
+					clip_loading = "";
+					clip_error = "The animation could not be read.";
+					show.clip = "";
+				}
+				return;
+			}
+			data.push_back(part);
+		}
+		clip_time = 0.0;
+		clip_playing = [info = info, data = data];
+		clip_loading = "";
+	});
+	loader.run();
+	return true;
+}
+
+draw_clip()
+{
+	if(!clip_playing)
+		return;
+	info = clip_playing.info;
+	pos = 0.0; //in frames
+	if(info.beats > 0)
+		pos = math.mod(Music.beat * show.speed, float(info.beats)) / info.beats * info.frames;
+	else
+	{
+		clip_time = math.mod(clip_time + TimeControl.current_delta * show.speed * info.fps, float(info.frames));
+		pos = clip_time;
+	}
+	a = int(pos) % info.frames;
+	b = (a + 1) % info.frames;
+	n = info.per_chunk;
+	size = info.frame_bytes;
+	ok = driver.clip_frame(clip_playing.data[int(a / n)], (a % n) * size, clip_playing.data[int(b / n)], (b % n) * size, pos - int(pos));
+	if(!ok)
+	{
+		stop_clip();
+		clip_error = "This animation was recorded for another LED setup.";
+	}
+}
+
+delete_clip(id)
+{
+	info = find_clip(id);
+	if(!info)
+		return false;
+	if(show.clip == id)
+		stop_clip();
+	for(i = 0; i < clips.size(); i++)
+	{
+		if(clips[i].id == id)
+		{
+			clips.erase(i);
+			break;
+		}
+	}
+	for(i = 0; i < show.scenes.size(); i++)
+	{
+		if(show.scenes[i].clip == id)
+			show.scenes[i].clip = "";
+	}
+	trigger_show_update = 1;
+	file_job([info]()
+	{
+		fileio.write_json(CLIPS_FILE, clips);
+		remove_chunks(info.id, info.chunks);
+	});
+	return true;
+}
+
+//[id (optional), name, frames, fps, frame_bytes, per_chunk, beats]: beats > 0 = the clip is that many beats long and follows the tempo
+clip_begin(d)
+{
+	id = file_id(d.id ? d.id : d.name); //a restored one keeps its id, the scenes know it
+	frames = int(d.frames);
+	per_chunk = int(d.per_chunk);
+	frame_bytes = int(d.frame_bytes);
+	bytes = frames * frame_bytes;
+	if(std.string(d.name ?? "") == "" || id == "" || frames < 1 || per_chunk < 1 || float(d.fps) <= 0.0)
+		return [ok = 0, error = "The animation has no name or no frames."];
+	if(frame_bytes != driver.layout().frame_bytes)
+		return [ok = 0, error = "The animation does not fit the LED setup of the controller."];
+	if(bytes > CLIP_MAX_BYTES)
+		return [ok = 0, error = "The animation is too long for the controller."];
+	//The new one is written next to an old one of the same name, so there must be room for it
+	if(esp32.free_space() < bytes + 128 * 1024)
+		return [ok = 0, error = "The memory of the controller is full. Delete an animation first."];
+	if(clip_upload)
+	{
+		old = clip_upload;
+		file_job([old]() { remove_chunks(old.id, old.chunks); });
+	}
+	//Another file name than a clip that is there: a broken transfer must not damage it
+	file = id;
+	for(n = 2; find_clip(file); n++)
+		file = id + "-" + n;
+	clip_upload = [id = file, name = std.string(d.name), frames = frames, fps = float(d.fps), frame_bytes = frame_bytes,
+		per_chunk = per_chunk, chunks = int((frames + per_chunk - 1) / per_chunk), beats = int(d.beats ?? 0), bytes = bytes, got = 0];
+	return [ok = 1, id = file];
+}
+
+//[i, data = binary]: in order
+clip_chunk(d)
+{
+	if(!clip_upload)
+		return [ok = 0, error = "No transfer is running."];
+	up = clip_upload;
+	i = int(d.i);
+	if(i == up.got - 1)
+		return [ok = 1]; //sent again because the answer got lost
+	if(i != up.got)
+		return [ok = 0, error = "A part of the animation is missing."];
+	frames = math.min(up.per_chunk, up.frames - i * up.per_chunk);
+	if(!d.data || d.data.size() != frames * up.frame_bytes)
+		return [ok = 0, error = "A part of the animation has the wrong length."];
+	data = d.data;
+	written = file_job([up, i, data]()
+	{
+		if(i == 0)
+			fileio.mkdir(CLIP_DIR);
+		return fileio.write_file(chunk_path(up.id, i), data);
+	});
+	if(!written)
+		return [ok = 0, error = "The controller could not write the animation."];
+	up.got = i + 1;
+	return [ok = 1];
+}
+
+clip_end()
+{
+	if(!clip_upload)
+		return [ok = 0, error = "No transfer is running."];
+	up = clip_upload;
+	if(up.got != up.chunks)
+		return [ok = 0, error = "A part of the animation is missing."];
+	clip_upload = None;
+	info = up.copy();
+	info.erase("got");
+	//A clip with the same name is replaced, the scenes that play it get the new one
+	old = "";
+	for(i = 0; i < clips.size(); i++)
+	{
+		if(clips[i].name == info.name)
+			old = clips[i].id;
+	}
+	clips.push_back(info);
+	if(old != "")
+	{
+		playing = show.clip == old;
+		for(i = 0; i < show.scenes.size(); i++)
+		{
+			if(show.scenes[i].clip == old)
+				show.scenes[i].clip = info.id;
+		}
+		delete_clip(old);
+		if(playing)
+			start_clip(info.id);
+	}
+	else
+		file_job([]() { fileio.write_json(CLIPS_FILE, clips); });
+	return [ok = 1, id = info.id];
+}
+
+//--- scenes --------------------------------------------------------------------------------------
+
+auto_elapsed = 0.0;
+auto_last_beat = 0.0;
+auto_phrases = 0;
+
+play_scene(i, by_hand = true)
+{
+	if(i < 0 || i >= show.scenes.size())
+		return false;
+	scene = show.scenes[i];
+	if(scene.look)
+	{
+		space_look = scene.look.copy();
+		apply_look(show.fade);
+		if(by_hand)
+			trigger_look_save = 1;
+	}
+	if(scene.variant)
+		set_variant(scene.variant);
+	show.scene = i;
+	auto_elapsed = 0.0;
+	auto_phrases = Music.phrase_count;
+	if(scene.clip)
+		start_clip(scene.clip);
+	else
+		stop_clip();
+	//The automatic change must not write the flash every few bars
+	if(by_hand)
+	{
+		trigger_show_update = 1;
+	}
+	return true;
+}
+
+save_scene(name, with_variant = false)
+{
+	name = std.string(name);
+	if(name == "")
+		name = "Scene " + (show.scenes.size() + 1);
+	scene = [name = name, clip = show.clip,
+		look = space_look.copy(), variant = with_variant ? variant_id() : ""];
+	show.scene = show.scenes.size();
+	for(i = 0; i < show.scenes.size(); i++)
+	{
+		if(show.scenes[i].name == name)
+			show.scene = i;
+	}
+	if(show.scene == show.scenes.size())
+		show.scenes.push_back(scene);
+	else
+		show.scenes[show.scene] = scene;
+	trigger_show_update = 1;
+}
+
+//Scenes from a project on another website: one with the name of a scene here replaces it
+add_scenes(list)
+{
+	if(!list)
+		return [ok = 0, error = "There are no scenes."];
+	for(k = 0; k < list.size(); k++)
+	{
+		if(!list[k].name || !list[k].look || !list[k].look.layers)
+			return [ok = 0, error = "This is no scene."];
+	}
+	for(k = 0; k < list.size(); k++)
+	{
+		scene = [name = std.string(list[k].name), clip = "", look = [layers = list[k].look.layers], variant = std.string(list[k].variant ?? "")];
+		at = show.scenes.size();
+		for(i = 0; i < show.scenes.size(); i++)
+		{
+			if(show.scenes[i].name == scene.name)
+				at = i;
+		}
+		if(at == show.scenes.size())
+			show.scenes.push_back(scene);
+		else
+			show.scenes[at] = scene;
+	}
+	trigger_show_update = 1;
+	return [ok = 1];
+}
+
+delete_scene(i)
+{
+	if(i < 0 || i >= show.scenes.size())
+		return;
+	show.scenes.erase(i);
+	if(show.scene == i)
+		show.scene = -1;
+	else if(show.scene > i)
+		show.scene--;
+	trigger_show_update = 1;
+}
+
+next_scene(dir, by_hand)
+{
+	count = show.scenes.size();
+	if(count == 0)
+		return;
+	if(show.scene < 0)
+		play_scene(0, by_hand);
+	else
+		play_scene((show.scene + dir + count) % count, by_hand);
+}
+
+auto_show()
+{
+	step = Music.beat - auto_last_beat;
+	if(step < -BEAT_WRAP / 2.0)
+		step += BEAT_WRAP;
+	new_bar = math.floor(Music.beat / 4.0) != math.floor(auto_last_beat / 4.0);
+	new_beat = math.floor(Music.beat) != math.floor(auto_last_beat);
+	auto_last_beat = Music.beat;
+	if(!show.auto_on || show.scenes.size() < 2)
+	{
+		auto_elapsed = 0.0;
+		auto_phrases = Music.phrase_count;
+		return;
+	}
+	if(step > 0.0)
+		auto_elapsed += step;
+
+	if(show.auto_phrase && Music.beat_now == "djwatch" && Music.dj_phrase != "")
+	{
+		//Two marks close together (a cue on the first beat of a phrase) are one change
+		if(auto_phrases != Music.phrase_count)
+		{
+			auto_phrases = Music.phrase_count;
+			if(auto_elapsed >= 4.0)
+				next_scene(1, false);
+		}
+		return;
+	}
+	auto_phrases = Music.phrase_count;
+	//half a beat early counts: the clock is pulled to the source while it runs
+	if(auto_elapsed >= show.auto_bars * 4.0 - 0.5 && (Music.bar_known ? new_bar : new_beat))
+		next_scene(1, false);
+}
+
+off_seconds = 0.0; //the sleep timer: how long until dark, 0 = not set
+off_last = 0;
+
+master_now()
+{
+	level = show.blackout ? 0.0 : show.master;
+	//the last minute of the sleep timer fades out
+	if(off_seconds > 0.0)
+		level *= math.min(1.0, off_seconds / 60.0);
+	return level;
+}
+
+apply_master()
+{
+	if(driver)
+		driver.set_master(master_now());
+}
+
+start_sleep_timer(minutes)
+{
+	off_seconds = math.clamp(minutes, 0.0, 600.0) * 60.0;
+	off_last = millis();
+}
+
+sleep_timer()
+{
+	now = millis();
+	if(off_seconds <= 0.0 || now - off_last < 200)
+		return;
+	off_seconds -= math.max(0, now - off_last) / 1000.0;
+	off_last = now;
+	if(off_seconds <= 0.0)
+	{
+		off_seconds = 0.0;
+		show.blackout = 1;
+	}
+	apply_master();
+}
+
+frame_hook = []()
+{
+	auto_show();
+	draw_clip();
+	if(!clip_playing)
+		draw_space(show.speed);
+	sleep_timer();
+};
+
+//--- control and status --------------------------------------------------------------------------
+
+
+apply_music()
+{
+	Music.beat_source = show.beat_source;
+	Music.level_source = show.level_source;
+	Music.fixed_bpm = float(show.bpm);
+	Music.device_name = net.name();
+}
+
+one_of(value, list, now)
+{
+	return list.has_value(value) ? value : now;
+}
+
+//Any of these keys; a key that is not there changes nothing
+show_control(d)
+{
+	saved = false;
+	if(d.has("master"))
+	{
+		show.master = math.clamp(float(d.master), 0.0, 1.0);
+		saved = true;
+	}
+	if(d.has("fade"))
+	{
+		show.fade = math.clamp(float(d.fade), 0.0, 10.0);
+		saved = true;
+	}
+	if(d.has("off_in"))
+		start_sleep_timer(float(d.off_in));
+	if(d.has("blackout"))
+	{
+		show.blackout = d.blackout ? 1 : 0;
+		//not saved: a controller that starts dark looks broken
+	}
+	if(d.has("speed"))
+	{
+		show.speed = math.clamp(float(d.speed), 0.0, 4.0);
+		saved = true;
+	}
+	if(d.has("beat_source"))
+	{
+		show.beat_source = one_of(d.beat_source, ["auto", "djwatch", "mic", "fixed"], show.beat_source);
+		saved = true;
+	}
+	if(d.has("level_source"))
+	{
+		show.level_source = one_of(d.level_source, ["auto", "mic", "djwatch", "beat"], show.level_source);
+		saved = true;
+	}
+	if(d.has("bpm"))
+	{
+		show.bpm = math.clamp(float(d.bpm), 30.0, 300.0);
+		saved = true;
+	}
+	if(d.has("auto_on"))
+	{
+		show.auto_on = d.auto_on ? 1 : 0;
+		saved = true;
+	}
+	if(d.has("auto_bars"))
+	{
+		show.auto_bars = math.clamp(int(d.auto_bars), 1, 256);
+		saved = true;
+	}
+	if(d.has("auto_phrase"))
+	{
+		show.auto_phrase = d.auto_phrase ? 1 : 0;
+		saved = true;
+	}
+	apply_music();
+	if(d.has("tap"))
+	{
+		//with bpm: the phone measured its taps itself, the way through the WLAN takes a different time for each of them
+		if(d.has("bpm"))
+			Music.on_beat();
+		else
+			Music.tap();
+		show.bpm = Music.fixed_bpm;
+		show.beat_source = Music.beat_source;
+		saved = true;
+	}
+	if(d.has("own_effects"))
+	{
+		own_effects_on = d.own_effects ? 1 : 0;
+		esp32.own_effects(own_effects_on);
+	}
+	if(d.has("save_scene"))
+		save_scene(d.save_scene, d.with_variant ? true : false);
+	if(d.has("delete_scene"))
+		delete_scene(int(d.delete_scene));
+	if(d.has("scene"))
+		play_scene(int(d.scene));
+	if(d.has("next"))
+		next_scene(int(d.next) < 0 ? -1 : 1, true);
+	if(d.has("clip"))
+	{
+		show.scene = -1;
+		if(d.clip == "")
+			stop_clip();
+		else
+			start_clip(d.clip);
+		saved = true;
+	}
+	if(d.has("delete_clip"))
+		delete_clip(d.delete_clip);
+	apply_master();
+	if(saved)
+		trigger_show_update = 1;
+}
+
+//What the page needs to draw the scenes
+scene_infos()
+{
+	list = [];
+	for(i = 0; i < show.scenes.size(); i++)
+	{
+		scene = show.scenes[i];
+		colours = [];
+		fx = "";
+		if(scene.look)
+		{
+			colours = scene.look.layers[0].colours;
+			fx = scene.look.layers[0].preset ?? scene.look.layers[0].fx;
+		}
+		list.push_back([name = scene.name, fx = fx, colours = colours, clip = scene.clip ?? "", variant = scene.variant ?? ""]);
+	}
+	return list;
+}
+
+show_status()
+{
+	names = [];
+	for(i = 0; i < show.scenes.size(); i++)
+		names.push_back(show.scenes[i].name);
+	clip_list = [];
+	for(i = 0; i < clips.size(); i++)
+	{
+		c = clips[i];
+		clip_list.push_back([id = c.id, name = c.name, seconds = c.frames / float(c.fps), beats = c.beats, bytes = c.bytes]);
+	}
+	output_names = [];
+	for(i = 0; i < led_segments.size(); i++)
+		output_names.push_back(std.string(led_segments[i].name ?? ""));
+	dj = [on = Music.dj_connected() ? 1 : 0, ip = Music.dj_ip, playing = Music.dj_playing ? 1 : 0, title = Music.dj_title,
+		artist = Music.dj_artist, phrase = Music.dj_phrase, to_phrase = Music.dj_to_phrase, to_cue = Music.dj_to_cue];
+	return [
+		version = PROTOCOL_VERSION,
+		name = net.name(), mac = net.mac(), ip = net.ip(),
+		receiving = esp32.receiving() ? 1 : 0,
+		own_effects = own_effects_on,
+		scenes = names, scene = show.scene,
+		clips = clip_list, clip = show.clip, clip_loading = clip_loading, clip_error = clip_error,
+		master = show.master, blackout = show.blackout, speed = show.speed, fade = show.fade, off_in = off_seconds / 60.0,
+		scene_list = scene_infos(), variant = variant_id(),
+		auto_on = show.auto_on, auto_bars = show.auto_bars, auto_phrase = show.auto_phrase,
+		beat_source = show.beat_source, level_source = show.level_source,
+		beat_now = Music.beat_now, level_now = Music.level_now,
+		bpm = Music.bpm, beat = Music.beat, bar_known = Music.bar_known ? 1 : 0,
+		levels = [Music.band(0), Music.band(4), Music.band(7)],
+		mic = mic_ok ? 1 : 0,
+		dj = dj,
+		layout = driver ? driver.layout() : None, output_names = output_names,
+		free_space = esp32.free_space(),
+	];
+}
+
+//--- backup --------------------------------------------------------------------------------------
+
+show_backup()
+{
+	return [format = "shizo-led-backup", version = PROTOCOL_VERSION, name = net.name(),
+		segments = led_segments, show = show, setup = space_setup, look = space_look];
+}
+
+restore_backup(data)
+{
+	if(!data)
+		return [ok = 0, error = "The backup can not be read."];
+	if(data.format != "shizo-led-backup" || !data.segments)
+		return [ok = 0, error = "This is no backup of an LED controller."];
+	if(data.version > PROTOCOL_VERSION)
+		return [ok = 0, error = "The backup is from a newer version of the controller."];
+	stop_clip();
+	led_segments = data.segments;
+	trigger_segment_update = true;
+	if(data.show)
+	{
+		missing = show_defaults();
+		for(i = 0; i < missing.size(); i++)
+		{
+			if(data.show.has(missing.key(i)))
+				show[missing.key(i)] = data.show[missing.key(i)];
+		}
+		show.clip = "";
+		trigger_show_update = 1;
+	}
+	space_setup = data.setup ?? setup_from_segments();
+	space.set_setup(space_setup);
+	trigger_setup_save = 1;
+	if(data.look)
+		set_look(data.look, 0.0);
+	update_segments();
+	apply_music();
+	apply_master();
+	return [ok = 1];
+}
+
+//Texts VibeVJ keeps on the controller (the layout of its LEDMapper), by key
+store_path(key)
+{
+	return STORE_DIR + "/" + file_id(key) + ".json";
+}
+
+store_set(key, text)
+{
+	if(file_id(key) == "")
+		return [ok = 0, error = "No key."];
+	text = std.string(text ?? "");
+	if(text.size() > STORE_MAX_BYTES)
+		return [ok = 0, error = "Too big for the controller."];
+	written = file_job([key, text]()
+	{
+		fileio.mkdir(STORE_DIR);
+		return fileio.write_string(store_path(key), text);
+	});
+	return written ? [ok = 1] : [ok = 0, error = "The controller could not write it."];
+}
+
+store_get(key)
+{
+	text = file_job([key]()
+	{
+		path = store_path(key);
+		return fileio.exists(path) ? fileio.read_string(path) : "";
+	});
+	return text ?? "";
+}
+
+//--- phone page and ShizoNet ---------------------------------------------------------------------
+
+show_routes(menu)
+{
+	menu.on_json("/show_get", [](post_data) { return show_status(); });
+	//what the LEDs show right now, R G B each, for the picture of the page
+	menu.on_data("/live_px", []() { return space.pixels(master_now()); });
+	space_routes(menu);
+	//[layers, fade]: set by hand, so no scene plays any more, and a clip would hide the change
+	menu.on_json("/space_look", [](post_data)
+	{
+		d = std.json(post_data.plain ?? "");
+		if(!d || !d.layers)
+			return [ok = 0, error = "This is no look."];
+		show.scene = -1;
+		if(show.clip != "")
+			stop_clip();
+		set_look([layers = d.layers], d.has("fade") ? d.fade : 0.25);
+		return [ok = 1];
+	});
+	menu.on_json("/scenes_add", [](post_data)
+	{
+		d = std.json(post_data.plain ?? "");
+		return add_scenes(d ? d.scenes : None);
+	});
+	menu.on_json("/show_set", [](post_data)
+	{
+		d = std.json(post_data.plain ?? "");
+		if(d)
+			show_control(d);
+		return show_status();
+	});
+}
+
+//Answers are JSON as text: the same on every side, and it can hold true / false (a ShizoNet JSON value can not)
+answer(cb)
+{
+	return [cb](dev, data)
+	{
+		try {
+			return std.string(cb(data));
+		}
+		catch(e) {
+			print("led command failed: ", e);
+			return "{\"ok\":0,\"error\":\"The controller could not do that.\"}";
+		}
+	};
+}
+
+show_commands()
+{
+	net.on_get("led_info", answer([](data) { return show_status(); }));
+	net.on_get("led_control", answer([](data)
+	{
+		d = std.json(data);
+		if(d)
+			show_control(d);
+		return show_status();
+	}));
+	net.on_get("led_backup_get", answer([](data) { return show_backup(); }));
+	net.on_get("led_backup_set", answer([](data) { return restore_backup(std.json(data)); }));
+	net.on_get("led_store_set", answer([](data) { return store_set(data.key, data.text); }));
+	net.on_get("led_store_get", [](dev, data) { return store_get(data); });
+	net.on_get("led_setup_get", answer([](data) { return [setup = space_setup]; }));
+	net.on_get("led_setup_set", answer([](data) { return set_setup(std.json(data)); }));
+	net.on_get("led_clip_begin", answer([](data) { return clip_begin(std.json(data)); }));
+	net.on_get("led_clip_chunk", answer([](data) { return clip_chunk(data); }));
+	net.on_get("led_clip_end", answer([](data) { return clip_end(); }));
+	net.on_get("led_clip_info", answer([](data) { return find_clip(data) ?? [ok = 0]; }));
+	net.on_get("led_clip_read", [](dev, data)
+	{
+		if(!find_clip(data.id))
+			return None;
+		return file_job([data]() { return fileio.read_file(chunk_path(data.id, int(data.i))); });
+	});
+}
+
+show_files_thread = None; //keeps the thread
+
+start_show()
+{
+	space.set_setup(space_setup);
+	apply_look(0.0);
+	show.blackout = 0;
+	Music.open();
+	apply_music();
+	apply_master();
+	files = std.thread(file_thread);
+	files.run();
+	show_files_thread = files;
+	show_commands();
+	if(show.clip != "")
+		start_clip(show.clip);
+}
